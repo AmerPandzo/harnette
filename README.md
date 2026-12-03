@@ -30,6 +30,16 @@ for coding agents.
 - **Pick the skills agents get.** Switch your installed Claude Code plugins on or off per repo.
 - **Mix agents per role.** For example Copilot CLI implements and Claude reviews, with a fallback to Claude when Copilot runs out of quota.
 
+<p align="center">
+  <img src="assets/screenshots/run.png" width="900" alt="Run tab: implementer, build and reviewer rounds of a loop, an edit's diff, a command allowed by the user, and a queued note">
+</p>
+
+| Board and task | Usage and budgets |
+|---|---|
+| <img src="assets/screenshots/task.png" alt="Board with a task open: its Markdown doc, status, checkpoints and Run button"> | <img src="assets/screenshots/usage.png" alt="Usage tab: Claude subscription windows, the running task and cost per task"> |
+
+<sub>Screenshots use a made-up demo repository.</sub>
+
 > **Status: alpha.** Used daily on macOS by its author. Windows and Linux are untested.
 
 ## Install
