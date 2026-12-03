@@ -682,15 +682,28 @@ impl Policy {
         if let Some(verb) = git_verbs(&words).into_iter().find(|v| self.git.denied().contains(v)) {
             return Verdict::Deny(format!("git {verb} is not allowed for agents; Harnette handles delivery."));
         }
-        if SHELL_OPERATORS.iter().any(|op| command.contains(op)) {
-            return if self.shell.single_command {
-                Verdict::Deny(
-                    "Run one plain command per call: no pipes, &&, ;, redirects or subshells. Retry without them.".into(),
-                )
-            } else {
-                access(self.shell.unlisted, "this compound command")
-            };
+        let refuse = || {
+            Verdict::Deny("Run one plain command per call: no pipes, &&, ;, redirects or subshells. Retry without them.".into())
+        };
+        // Subshells and file redirects can't be judged by their first word: always the unlisted rule.
+        let Some(parts) = command_parts(command) else {
+            return if self.shell.single_command { refuse() } else { access(self.shell.unlisted, "this compound command") };
+        };
+        if parts.len() > 1 && self.shell.single_command {
+            return refuse();
         }
+        // A compound command is allowed only when every part is.
+        let verdicts: Vec<Verdict> = parts.iter().map(|part| self.plain_command(part, repo)).collect();
+        if let Some(denied) = verdicts.iter().find(|v| matches!(v, Verdict::Deny(_))) {
+            return denied.clone();
+        }
+        if verdicts.contains(&Verdict::Ask) {
+            return Verdict::Ask;
+        }
+        verdicts.into_iter().next().unwrap_or_else(|| access(self.shell.unlisted, "this command"))
+    }
+
+    fn plain_command(&self, command: &str, repo: &Path) -> Verdict {
         let mut plain: Vec<&str> = command.split_whitespace().collect();
         if plain.first() == Some(&"git") {
             // `git -C <dir> diff` is `git diff` run elsewhere: match on the subcommand, and treat
@@ -720,7 +733,46 @@ impl Policy {
     }
 }
 
-const SHELL_OPERATORS: &[&str] = &["&&", "||", ";", "|", "`", "$(", ">", "<", "\n"];
+/// The commands of a `|`, `||`, `&&`, `&`, `;` or newline chain, split outside quotes. `None` when it
+/// has a subshell (`$(`, backtick) or a redirect other than to /dev/null or another descriptor (`2>&1`).
+fn command_parts(command: &str) -> Option<Vec<&str>> {
+    let b = command.as_bytes();
+    let (mut parts, mut start, mut i) = (Vec::new(), 0, 0);
+    let (mut single, mut double) = (false, false);
+    while i < b.len() {
+        let rest = &command[i..];
+        match b[i] {
+            b'\\' if !single => i += 1, // skip the escaped character
+            b'\'' if !double => single = !single,
+            b'"' if !single => double = !double,
+            b'`' if !single => return None,
+            b'$' if !single && rest.starts_with("$(") => return None,
+            _ if single || double => {}
+            b'>' | b'<' => {
+                let to = rest.trim_start_matches(['>', '<', '&']).trim_start();
+                let harmless = rest.starts_with(">&") && to.starts_with(|c: char| c.is_ascii_digit())
+                    || rest.starts_with(">&-")
+                    || to.starts_with("/dev/null");
+                if !harmless {
+                    return None;
+                }
+                let skip = rest.len() - to.len();
+                i += skip + if to.starts_with("/dev/null") { "/dev/null".len() } else { 1 };
+                continue;
+            }
+            b'|' | b'&' | b';' | b'\n' => {
+                parts.push(&command[start..i]);
+                i += if rest.starts_with("||") || rest.starts_with("&&") { 2 } else { 1 };
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&command[start..]);
+    Some(parts.into_iter().map(str::trim).filter(|p| !p.is_empty()).collect())
+}
 
 fn access(a: Access, what: &str) -> Verdict {
     match a {
@@ -1162,6 +1214,31 @@ mod tests {
         assert_eq!(bash(&loose, "git log | head"), Verdict::Ask);
         assert!(matches!(bash(&loose, "mvn -B verify"), Verdict::Allow(_)));
         assert!(matches!(bash(&loose, "mvnw test"), Verdict::Ask), "prefix is word-wise, not character-wise");
+    }
+
+    #[test]
+    fn operators_inside_quotes_are_text() {
+        let p = Policy::default();
+        let grep = r#"grep -n "Repository\|protected\|public .*(" src/test/java/BaseIT.java"#;
+        assert!(matches!(bash(&p, grep), Verdict::Allow(_)));
+        assert!(matches!(bash(&p, "grep -E 'a|b;c>d' src"), Verdict::Allow(_)));
+        assert!(matches!(bash(&p, r"grep a\|b src"), Verdict::Allow(_)));
+        assert!(matches!(bash(&p, r#"grep "$(rm -rf x)" src"#), Verdict::Deny(_)), "$( substitutes inside double quotes");
+        assert!(matches!(bash(&p, "grep '$(x)' src"), Verdict::Allow(_)), "but not inside single quotes");
+    }
+
+    #[test]
+    fn compound_commands_are_judged_per_part() {
+        let p = Policy::from_toml("[shell]\nsingle_command = false\nallow = [\"cd\", \"grep\", \"head\", \"tail\", \"mvn\", \"git log\"]").unwrap();
+        assert!(matches!(bash(&p, "grep -rl x src | head -5"), Verdict::Allow(_)));
+        assert!(matches!(bash(&p, "cd /work/repo && mvn -q -o compile 2>&1 | tail -100"), Verdict::Allow(_)));
+        assert!(matches!(bash(&p, "git log 2>/dev/null; grep x src >/dev/null"), Verdict::Allow(_)));
+        assert_eq!(bash(&p, "grep x src | xargs rm"), Verdict::Ask, "one unlisted part asks");
+        assert_eq!(bash(&p, "grep x src > out.txt"), Verdict::Ask, "a file redirect writes");
+        assert_eq!(bash(&p, "grep x $(cat list)"), Verdict::Ask, "subshell");
+        assert_eq!(bash(&p, "grep x `cat list`"), Verdict::Ask, "backtick subshell");
+        assert!(matches!(bash(&p, "grep x src && git push"), Verdict::Deny(_)), "git deny wins");
+        assert!(matches!(bash(&p, "grep x src & mvn verify"), Verdict::Allow(_)));
     }
 
     #[test]
