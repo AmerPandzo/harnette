@@ -35,6 +35,8 @@ struct SessionInner {
     watchdog: Mutex<Option<Watchdog>>,
     /// Agents that ran out of quota in this session; their roles go to Claude for the rest of it.
     exhausted: Mutex<Vec<Agent>>,
+    /// Notes sent while no agent ran (e.g. during a build); the next agent gets them. Lock before `current`.
+    queued: Mutex<Vec<(String, Vec<String>)>>,
 }
 
 #[derive(Clone, Default)]
@@ -48,7 +50,39 @@ impl Session {
     }
 
     pub async fn note(&self, text: &str, images: &[String]) -> anyhow::Result<()> {
-        self.current().context("No agent is running right now (Harnette may be building).")?.note(text, images).await
+        let handle = {
+            let mut queued = self.inner.queued.lock().unwrap();
+            match self.current() {
+                Some(h) => h,
+                None => {
+                    if self.is_finished() {
+                        bail!("the run has already finished");
+                    }
+                    queued.push((text.to_string(), images.to_vec()));
+                    if let Some(sink) = self.inner.sink.lock().unwrap().clone() {
+                        sink(RunEvent::NoteQueued { text: text.to_string(), images: images.to_vec() });
+                    }
+                    return Ok(());
+                }
+            }
+        };
+        handle.note(text, images).await
+    }
+
+    /// Make `handle` the running agent and hand it the notes queued while none ran.
+    async fn set_current(&self, handle: &RunHandle) {
+        let queued = {
+            let mut queued = self.inner.queued.lock().unwrap();
+            self.inner.current.lock().unwrap().replace(handle.clone());
+            std::mem::take(&mut *queued)
+        };
+        for (text, images) in queued {
+            if let Err(e) = handle.note(&text, &images).await
+                && let Some(sink) = self.inner.sink.lock().unwrap().clone()
+            {
+                sink(RunEvent::Info { message: format!("Your queued note was not delivered: {e:#}") });
+            }
+        }
     }
 
     pub fn stop(&self) {
@@ -188,7 +222,7 @@ impl Session {
         sink: &Sink,
     ) -> anyhow::Result<bool> {
         loop {
-            self.inner.current.lock().unwrap().replace(handle.clone());
+            self.set_current(&handle).await;
             let ok = handle.wait().await;
             self.inner.current.lock().unwrap().take();
             if ok || !handle.quota_exhausted() || self.cancelled() || cfg.worker.agent == Agent::Claude {
@@ -730,6 +764,19 @@ async fn run_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn notes_queue_while_no_agent_runs() {
+        let s = Session::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        s.inner.sink.lock().unwrap().replace(Arc::new(move |e: RunEvent| log.lock().unwrap().push(e)));
+        s.note("use the IT base class", &[]).await.unwrap();
+        assert_eq!(s.inner.queued.lock().unwrap().len(), 1, "kept for the next agent");
+        assert!(matches!(&seen.lock().unwrap()[..], [RunEvent::NoteQueued { text, .. }] if text == "use the IT base class"));
+        s.inner.finished.store(true, Ordering::SeqCst);
+        assert!(s.note("too late", &[]).await.is_err(), "a finished run refuses notes");
+    }
 
     #[test]
     fn build_summary_covers_every_repo() {

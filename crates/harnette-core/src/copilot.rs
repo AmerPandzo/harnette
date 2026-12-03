@@ -33,7 +33,7 @@ struct Inner {
     replies: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     next_id: AtomicU64,
     session_id: Mutex<Option<String>>,
-    notes: Mutex<Vec<String>>,
+    notes: Mutex<Vec<(String, Vec<String>)>>,
     /// Assistant text of the current message, flushed as one Text event.
     text: Mutex<String>,
     last_text: Mutex<String>,
@@ -67,8 +67,8 @@ impl Handle {
         if self.is_finished() {
             bail!("the run has already finished");
         }
-        self.inner.notes.lock().unwrap().push(format!("{text}{}", attach::listing(images)));
-        (self.inner.emit)(RunEvent::Note { text: text.to_string(), images: images.to_vec() });
+        self.inner.notes.lock().unwrap().push((text.to_string(), images.to_vec()));
+        (self.inner.emit)(RunEvent::NoteQueued { text: text.to_string(), images: images.to_vec() });
         Ok(())
     }
 
@@ -555,7 +555,14 @@ async fn drive(inner: &Arc<Inner>, repo: &Path, model: Option<String>, prompt: S
         if notes.is_empty() {
             return Ok(stop);
         }
-        text = notes.iter().map(|n| format!("Note from the human supervisor: {n}")).collect::<Vec<_>>().join("\n\n");
+        for (t, images) in &notes {
+            (inner.emit)(RunEvent::Note { text: t.clone(), images: images.clone() });
+        }
+        text = notes
+            .iter()
+            .map(|(t, images)| format!("Note from the human supervisor: {t}{}", attach::listing(images)))
+            .collect::<Vec<_>>()
+            .join("\n\n");
         text.push_str("\n\nTake this into account and continue the task; keep following the earlier rules.");
     }
 }

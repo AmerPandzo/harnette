@@ -83,16 +83,38 @@
     return () => clearInterval(t);
   });
 
+  /** Notes sent but not yet read by an agent: each `note_queued` until its `note` arrives. */
+  let queued = $derived.by(() => {
+    const q: { text: string; images?: string[] }[] = [];
+    for (const e of run.events) {
+      if (e.kind === "note_queued") q.push(e);
+      else if (e.kind === "note") {
+        const i = q.findIndex((x) => x.text === e.text);
+        if (i >= 0) q.splice(i, 1);
+      }
+    }
+    return q;
+  });
+
+  let sending = $state(false);
+  let sendError = $state("");
+
   async function submitNote(ev?: Event) {
     ev?.preventDefault();
-    if ((!note.trim() && !noteImages.length) || !run.running) return;
+    if ((!note.trim() && !noteImages.length) || !run.running || sending) return;
+    sending = true;
+    sendError = "";
     try {
       const paths = await upload(repo, run.slug, noteImages);
       await sendNote(note.trim() || "See the attached image.", paths);
       note = "";
       noteImages = [];
+      stick = true;
     } catch (e) {
-      run.error = String(e);
+      // Shown next to the composer: the feed's error callout is at the top, out of sight.
+      sendError = String(e);
+    } finally {
+      sending = false;
     }
   }
   function onKey(e: KeyboardEvent) {
@@ -321,8 +343,22 @@
           </div>
         {/if}
       {/each}
+      {#if queued.length}
+        <div class="queued">
+          {#each queued as q, qi (qi)}
+            <div class="you pending">
+              <span class="youlabel">You · queued</span>{q.text}{#if q.images?.length}
+                <span class="faint"> (+{q.images.length} image{q.images.length === 1 ? "" : "s"})</span>{/if}
+            </div>
+          {/each}
+          <div class="queuedhint faint">
+            {run.running ? "Will be sent when the current step finishes." : "Not sent: the run ended before an agent could read it."}
+          </div>
+        </div>
+      {/if}
     </div>
 
+    {#if sendError}<div class="senderror"><Icon name="alert" size={13} /> {sendError}</div>{/if}
     <form class="composer" onsubmit={submitNote} bind:this={composer}>
       <div class="cbody">
       <Attachments bind:this={attach} bind:items={noteImages} zone={composer} disabled={!run.running} compact />
@@ -338,7 +374,7 @@
       <button type="button" class="ghost send" onclick={() => attach?.pick()} disabled={!run.running} title="Attach images (or paste / drop them)"
         ><Icon name="paperclip" size={15} /></button
       >
-      <button type="submit" class="primary send" disabled={!run.running || (!note.trim() && !noteImages.length)} title="Send"
+      <button type="submit" class="primary send" disabled={sending || !run.running || (!note.trim() && !noteImages.length)} title="Send"
         ><Icon name="send" size={14} /></button
       >
     </form>
@@ -667,6 +703,27 @@
     border-radius: 12px 12px 4px 12px;
     white-space: pre-wrap;
     margin: 4px 0;
+  }
+  .queued {
+    display: flex;
+    flex-direction: column;
+  }
+  .you.pending {
+    opacity: 0.55;
+    border: 1px dashed currentColor;
+  }
+  .queuedhint {
+    align-self: flex-end;
+    font-size: 11px;
+    margin: 0 4px 6px;
+  }
+  .senderror {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    margin: 0 22px 6px;
+    font-size: 12px;
+    color: var(--bad);
   }
   .youlabel {
     display: block;

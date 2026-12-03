@@ -33,6 +33,12 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<String>,
     },
+    /// A note waiting for an agent (none running, or Copilot mid-turn); a `Note` follows on delivery.
+    NoteQueued {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<String>,
+    },
     /// Token usage of one assistant message; repeated per content block, so consumers dedupe by id.
     Usage { message_id: String, new_tokens: u64 },
     Quota { status: String, five_hour: f64, seven_day: f64 },
